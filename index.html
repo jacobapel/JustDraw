@@ -1,3 +1,4 @@
+<!-- JustDraw.html | עודכן: 2026-12-02 08:11 (UTC+2) -->
 <!DOCTYPE html>
 <html lang="he" dir="rtl">
 <head>
@@ -43,7 +44,7 @@ html,body{width:100%;height:100%;overflow:hidden;touch-action:none;
   display:none;
   box-shadow:0 1px 4px rgba(0,0,0,.3);
 }
-#pieceCanvas{position:absolute;top:0;left:0;z-index:10;touch-action:none;display:none;}
+#pieceCanvas{position:absolute;top:0;left:0;z-index:10;touch-action:none;display:none;background:transparent;}
 
 /* ── TOP BAR ── */
 #topBar{position:fixed;top:0;left:0;right:0;height:var(--top-h);background:var(--panel);border-bottom:1px solid #2a2a4a;display:flex;align-items:center;gap:7px;padding:0 8px;z-index:30;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;}
@@ -475,7 +476,7 @@ body{ position:fixed; overflow:hidden; }
       <button onclick="cutToggleExpand()" id="cutExpandBtn"
         style="background:none;border:none;color:#f0c060;font-size:15px;cursor:pointer;padding:0;line-height:1;">⚙️</button>
       <span style="font-size:13px;color:#f0c060;font-weight:600;">✂️ חותך</span>
-      <button id="cutPasteBtn" disabled onclick="cutStartPasteMode()"
+      <button id="cutPasteBtn" onclick="cutStartPasteMode()"
         style="padding:5px 11px;border-radius:10px;background:#1a3a1a;border:1.5px solid #44bb44;color:#88ff88;font-family:Heebo,sans-serif;font-size:12px;cursor:pointer;"
         title="לחץ, ואז לחץ על הציור כדי להדביק שם">🖼️ הדבק בנגיעה</button>
       <span id="cutStatus" style="font-size:12px;color:#aaa;flex:1;"></span>
@@ -522,6 +523,9 @@ body{ position:fixed; overflow:hidden; }
         </label>
         <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);cursor:pointer;">
           <input type="checkbox" id="cutOutline" style="accent-color:#e9a020;"> קו צבעוני
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);cursor:pointer;">
+          <input type="checkbox" id="cutFill" style="accent-color:#e9a020;"> השלם רקע
         </label>
         <div id="cutOutlineOpts" style="display:none;align-items:center;gap:6px;">
           <div id="cutSwatches" style="display:flex;gap:4px;"></div>
@@ -1541,7 +1545,7 @@ function compassStop(){
 // ══════════════════════════════════════
 const cutC2 = document.getElementById('cutCanvas');
 const cutCtx2 = cutC2 ? cutC2.getContext('2d') : null;
-let cutSel=null, cutSelBB=null, cutSeeds=[], cutOutCanvas=null;
+let cutSel=null, cutSelBB=null, cutSeeds=[], cutOutCanvas=null, cutBorderColor=null, cutPreSnap=null;
 // last click position in canvas coords (for paste-at-touch)
 let cutLastX=0, cutLastY=0;
 
@@ -1618,7 +1622,7 @@ function cutChanged(){
 }
 
 function cutReset(){
-  cutSel=null; cutSelBB=null; cutSeeds=[]; cutOutCanvas=null;
+  cutSel=null; cutSelBB=null; cutSeeds=[]; cutOutCanvas=null; cutBorderColor=null; cutPreSnap=null;
   cutPasteMode=false;
   if(cutC2) cutC2.style.cursor='crosshair';
   if(cutCtx2) cutCtx2.clearRect(0,0,cutC2.width,cutC2.height);
@@ -1630,16 +1634,120 @@ function cutReset(){
 
 function cutFlood(pix,W,H,sx,sy,tol){
   const n=W*H, m=new Uint8Array(n), st2=new Int32Array(n); let sp=0;
-  const p0=(sy*W+sx)*4, r0=pix[p0],g0=pix[p0+1],b0=pix[p0+2],a0=pix[p0+3];
   const lim=(tol*3)*(tol*3);
-  const ok=i=>{const j=i*4,dr=pix[j]-r0,dg=pix[j+1]-g0,db=pix[j+2]-b0,da=pix[j+3]-a0;return dr*dr+dg*dg+db*db+da*da<=lim;};
-  const s=sy*W+sx; m[s]=1; st2[sp++]=s;
-  while(sp){const i=st2[--sp], x=i%W; let q;
-    if(x>0){q=i-1;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
-    if(x<W-1){q=i+1;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
-    if(i>=W){q=i-W;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
-    if(i<n-W){q=i+W;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
+  // Helper: color distance squared between pixel at index i and a color [r,g,b,a]
+  const distSq=(i,r,g,b,a)=>{const j=i*4,dr=pix[j]-r,dg=pix[j+1]-g,db=pix[j+2]-b,da=pix[j+3]-a;return dr*dr+dg*dg+db*db+da*da;};
+
+  // Step 1: find border color by scanning all 4 directions from (sx,sy) to edges.
+  // Collect all "different" color clusters, pick the one that appears in the most directions
+  // (the border surrounds the click point, so it appears on all 4 sides; inner pattern colors appear on fewer).
+  const p0=(sy*W+sx)*4, r0=pix[p0],g0=pix[p0+1],b0=pix[p0+2],a0=pix[p0+3];
+
+  // For each direction, collect the sequence of distinct color groups (runs of similar pixels)
+  // and find the last color group before hitting the canvas edge — that's the boundary color candidate.
+  // We cluster pixels along each scanline into color runs and pick the rarest run type.
+  const scanLine=(coords)=>{
+    // coords: array of [pixelIndex] along a scan direction
+    // returns array of {r,g,b,a} for each "different-from-start" pixel hit
+    const hits=[];
+    for(const idx of coords){
+      if(distSq(idx,r0,g0,b0,a0)>lim){
+        const j=idx*4;
+        hits.push([pix[j],pix[j+1],pix[j+2],pix[j+3]]);
+      }
+    }
+    return hits;
+  };
+  const right=[]; for(let x=sx+1;x<W;x++) right.push(sy*W+x);
+  const left2=[]; for(let x=sx-1;x>=0;x--) left2.push(sy*W+x);
+  const down=[]; for(let y=sy+1;y<H;y++) down.push(y*W+sx);
+  const up2=[]; for(let y=sy-1;y>=0;y--) up2.push(y*W+sx);
+
+  // From each direction, find the LAST cluster of a unique color (not matching r0 and not matching the dominant "pattern" color)
+  // Strategy: scan all 4 dirs, collect the last pixel before the edge in each dir that differs from start,
+  // then among all those, find the color that appears most uniformly in all 4 directions (the border).
+  const lastDiff=(idxArr)=>{
+    for(let i=idxArr.length-1;i>=0;i--){
+      if(distSq(idxArr[i],r0,g0,b0,a0)>lim){const j=idxArr[i]*4;return[pix[j],pix[j+1],pix[j+2],pix[j+3]];}
+    }
+    return null;
+  };
+  const candidates=[lastDiff(right),lastDiff(left2),lastDiff(down),lastDiff(up2)].filter(Boolean);
+
+  // Among candidates, find the color that most candidates agree on (within tolerance)
+  let borderR=r0,borderG=g0,borderB=b0,borderA=a0, foundBorder=false;
+  if(candidates.length>0){
+    // find the candidate color with most matches
+    let best=0, bestC=candidates[0];
+    for(const c of candidates){
+      let cnt=0;
+      for(const d of candidates) if((c[0]-d[0])**2+(c[1]-d[1])**2+(c[2]-d[2])**2+(c[3]-d[3])**2<=lim) cnt++;
+      if(cnt>best){best=cnt;bestC=c;}
+    }
+    [borderR,borderG,borderB,borderA]=bestC; foundBorder=true;
   }
+
+  if(!foundBorder){
+    // No border found — fall back to classic flood fill by similarity
+    const ok=i=>distSq(i,r0,g0,b0,a0)<=lim;
+    const s=sy*W+sx; m[s]=1; st2[sp++]=s;
+    while(sp){const i=st2[--sp], x=i%W; let q;
+      if(x>0){q=i-1;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
+      if(x<W-1){q=i+1;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
+      if(i>=W){q=i-W;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
+      if(i<n-W){q=i+W;if(!m[q]&&ok(q)){m[q]=1;st2[sp++]=q;}}
+    }
+    return m;
+  }
+
+  // Step 2: find the distance to the border in each direction, to get a bounding radius
+  const findDist=(idxArr)=>{
+    for(let i=0;i<idxArr.length;i++){
+      if(distSq(idxArr[i],borderR,borderG,borderB,borderA)<=lim) return i+1;
+    }
+    return idxArr.length;
+  };
+  const dR=findDist(right), dL=findDist(left2), dD=findDist(down), dU=findDist(up2);
+  // bounding box: allow some margin beyond the detected border distances
+  const margin=Math.round(tol)+3;
+  const bx0=Math.max(0,sx-dL-margin), bx1=Math.min(W-1,sx+dR+margin);
+  const by0=Math.max(0,sy-dU-margin), by1=Math.min(H-1,sy+dD+margin);
+
+  // flood fill that stops at border color AND stays within bounding box
+  const isBorder=i=>distSq(i,borderR,borderG,borderB,borderA)<=lim;
+  if(isBorder(sy*W+sx)){return m;} // clicked on border itself
+  const s=sy*W+sx; m[s]=1; st2[sp++]=s;
+  while(sp){const i=st2[--sp], x=i%W, y=(i/W)|0; let q;
+    if(x-1>=bx0){q=i-1;if(!m[q]&&!isBorder(q)){m[q]=1;st2[sp++]=q;}}
+    if(x+1<=bx1){q=i+1;if(!m[q]&&!isBorder(q)){m[q]=1;st2[sp++]=q;}}
+    if(y-1>=by0){q=i-W;if(!m[q]&&!isBorder(q)){m[q]=1;st2[sp++]=q;}}
+    if(y+1<=by1){q=i+W;if(!m[q]&&!isBorder(q)){m[q]=1;st2[sp++]=q;}}
+  }
+
+  // Step 3: add border pixels to selection (dilate the border into the mask)
+  // The flood-fill (m) already covers the inside. Now add the border pixels.
+  // We find border pixels by looking for pixels adjacent to the inside (m==1) that are border-colored.
+  const toAdd=[];
+  for(let y=by0;y<=by1;y++)for(let x=bx0;x<=bx1;x++){
+    const i=y*W+x;
+    if(m[i]) continue; // already inside
+    if(!isBorder(i)) continue; // not border color
+    // check if adjacent to inside
+    const adj=(x>0&&m[i-1])||(x<W-1&&m[i+1])||(y>0&&m[i-W])||(y<H-1&&m[i+W]);
+    if(adj) toAdd.push(i);
+  }
+  for(const i of toAdd) m[i]=1;
+  // dilate one more pass to catch thick borders
+  const toAdd2=[];
+  for(let y=by0;y<=by1;y++)for(let x=bx0;x<=bx1;x++){
+    const i=y*W+x;
+    if(m[i]) continue;
+    if(!isBorder(i)) continue;
+    const adj=(x>0&&m[i-1])||(x<W-1&&m[i+1])||(y>0&&m[i-W])||(y<H-1&&m[i+W]);
+    if(adj) toAdd2.push(i);
+  }
+  for(const i of toAdd2) m[i]=1;
+  if(foundBorder) cutBorderColor=[borderR,borderG,borderB,borderA];
   return m;
 }
 function cutBbox(m,W,H){
@@ -1742,9 +1850,10 @@ function cutBuildOutput(pix2,W2,H2){
     const gx=ex0+x, gy=ey0+y;
     const inSel=gx>=0&&gy>=0&&gx<W2&&gy<H2&&cutSel[gy*W2+gx]===1;
     if(inSel){
-      // פיקסל בתוך הבחירה — צבע מהציור המקורי
+      // פיקסל בתוך הבחירה — צבע מהציור המקורי (אך לא פיקסלי היקף)
       const s=(gy*W2+gx)*4;
-      o[j]=pix2[s];o[j+1]=pix2[s+1];o[j+2]=pix2[s+2];o[j+3]=255;
+      let pr=pix2[s],pg=pix2[s+1],pb2=pix2[s+2],pa=255;
+      o[j]=pr;o[j+1]=pg;o[j+2]=pb2;o[j+3]=pa;
     } else if(b&&dd>0&&dd<=lb){
       // מסגרת — צבע מהציור (ממשיך מהצורה החוצה)
       const gx2=Math.max(0,Math.min(W2-1,gx)), gy2=Math.max(0,Math.min(H2-1,gy));
@@ -1778,13 +1887,179 @@ async function cutCopyResult(){
 let cutPasteMode=false; // waiting for tap to place
 
 function cutStartPasteMode(){
-  if(!cutOutCanvas){cutStatus('קודם בחר שטח.');return;}
+  // זיהוי אוטומטי של צורה סגורה בצבע האדום (#e94560, ±40)
+  const cw=MC.width, ch=MC.height;
+  const imgData=ctx.getImageData(0,0,cw,ch);
+  // snapData = הציור לפני ציור הצורה האדומה (נשמר בכניסה ל-cut mode)
+  let snapData = cutPreSnap || imgData;
+  const pix=imgData.data;
+  const n=cw*ch;
+
+  // צבע האדום של ההיקף
+  const BR=233, BG=69, BB=96;
+  const tol=40, lim=tol*tol*3;
+  const isRed=i=>{const j=i*4,dr=pix[j]-BR,dg=pix[j+1]-BG,db=pix[j+2]-BB;return dr*dr+dg*dg+db*db<=lim&&pix[j+3]>128;};
+
+  // מצא את כל הפיקסלים האדומים ואת ה-BB שלהם
+  let rx0=cw,ry0=ch,rx1=-1,ry1=-1, redCount=0;
+  for(let y=0;y<ch;y++)for(let x=0;x<cw;x++){
+    if(isRed(y*cw+x)){
+      if(x<rx0)rx0=x; if(x>rx1)rx1=x;
+      if(y<ry0)ry0=y; if(y>ry1)ry1=y;
+      redCount++;
+    }
+  }
+  if(redCount<10||rx1<0){cutStatus('⚠️ לא נמצאה צורה אדומה. צייר צורה סגורה באדום.');return;}
+
+  // מצא seed פנימי — נסה את המרכז של ה-BB, ואם אדום — סרוק לנקודה לא-אדומה קרובה
+  const mcx=Math.round((rx0+rx1)/2), mcy=Math.round((ry0+ry1)/2);
+  let seedX=-1, seedY=-1;
+  outer: for(let r=0;r<=Math.max(rx1-rx0,ry1-ry0)/2;r++){
+    for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){
+      if(Math.abs(dx)!==r&&Math.abs(dy)!==r)continue;
+      const tx=mcx+dx, ty=mcy+dy;
+      if(tx<0||ty<0||tx>=cw||ty>=ch)continue;
+      if(!isRed(ty*cw+tx)){seedX=tx;seedY=ty;break outer;}
+    }
+  }
+  if(seedX<0){cutStatus('⚠️ לא נמצאה נקודה פנימית. ודא שהצורה סגורה.');return;}
+
+  // flood-fill פנימי — עצור בפיקסלים אדומים
+  const inside=new Uint8Array(n);
+  const stack=new Int32Array(n); let sp=0;
+  const s=seedY*cw+seedX; inside[s]=1; stack[sp++]=s;
+  // הגבל ל-BB עם margin
+  const mg=5;
+  const fx0=Math.max(0,rx0-mg),fx1=Math.min(cw-1,rx1+mg);
+  const fy0=Math.max(0,ry0-mg),fy1=Math.min(ch-1,ry1+mg);
+  while(sp){
+    const i=stack[--sp], x=i%cw, y=(i/cw)|0;
+    if(x>fx0){const q=i-1;if(!inside[q]&&!isRed(q)){inside[q]=1;stack[sp++]=q;}}
+    if(x<fx1){const q=i+1;if(!inside[q]&&!isRed(q)){inside[q]=1;stack[sp++]=q;}}
+    if(y>fy0){const q=i-cw;if(!inside[q]&&!isRed(q)){inside[q]=1;stack[sp++]=q;}}
+    if(y<fy1){const q=i+cw;if(!inside[q]&&!isRed(q)){inside[q]=1;stack[sp++]=q;}}
+  }
+
+  // Remove anti-aliased red fringe connected to the cutting contour.
+  // The snapshot may already contain the red contour (drawn before entering cut mode).
+  // Only remove red-tinted pixels touching the contour, not unrelated interior artwork.
+  const fringe=new Uint8Array(n);
+  const queue=new Int32Array(n); let head=0,tail=0;
+  const redTint=i=>{const j=i*4;return pix[j+3]>0 && pix[j]>pix[j+1] && pix[j]>pix[j+2];};
+  for(let y=fy0;y<=fy1;y++)for(let x=fx0;x<=fx1;x++){
+    const i=y*cw+x;
+    if(isRed(i)){fringe[i]=1;queue[tail++]=i;}
+  }
+  while(head<tail){
+    const i=queue[head++], x=i%cw,y=(i/cw)|0;
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+      const xx=x+dx,yy=y+dy;
+      if(xx<fx0||xx>fx1||yy<fy0||yy>fy1)continue;
+      const q=yy*cw+xx;
+      if(!fringe[q]&&redTint(q)){fringe[q]=1;queue[tail++]=q;}
+    }
+  }
+  for(let i=0;i<n;i++)if(fringe[i])inside[i]=0;
+
+  // Recover the drawing before the temporary red cutting contour.
+  // Search backwards through drawing history, without undoing the copied piece.
+  const contourPixels=[];
+  for(let i=0;i<n;i++) if(fringe[i]) contourPixels.push(i*4);
+  const samePixel=(a,b,j)=>a[j]===b[j]&&a[j+1]===b[j+1]&&a[j+2]===b[j+2]&&a[j+3]===b[j+3];
+  let restoredContour=false;
+  for(let k=undoStack.length-1;k>=0;k--){
+    const old=undoStack[k];
+    if(old.width!==cw||old.height!==ch) continue;
+    let clean=true;
+    for(const j of contourPixels){
+      const d=old.data;
+      if(d[j+3]>0 && d[j]>d[j+1] && d[j]>d[j+2] && samePixel(d,pix,j)){clean=false;break;}
+    }
+    if(!clean) continue;
+    const restored=ctx.createImageData(cw,ch);
+    restored.data.set(pix);
+    for(const j of contourPixels) restored.data.set(old.data.subarray(j,j+4),j);
+    snapData=restored;
+    restoredContour=true;
+    break;
+  }
+  if(!restoredContour){
+    cutStatus('⚠️ לא נמצא מצב קודם של ההיקף; הציור המקורי נשמר.');
+  }
+
+  // BB של הפנים
+  let bx0=cw,by0=ch,bx1=-1,by1=-1;
+  for(let y=fy0;y<=fy1;y++)for(let x=fx0;x<=fx1;x++){
+    if(inside[y*cw+x]){if(x<bx0)bx0=x;if(x>bx1)bx1=x;if(y<by0)by0=y;if(y>by1)by1=y;}
+  }
+  if(bx1<0){cutStatus('⚠️ לא נמצא שטח פנימי.');return;}
+
+  // בנה חתיכה מה-snapshot לפני ציור ההיקף (cutPreSnap)
+  const bw=bx1-bx0+1, bh=by1-by0+1;
+  const pieceC=document.createElement('canvas');
+  pieceC.width=bw; pieceC.height=bh;
+  pieceC._ox=bx0; pieceC._oy=by0;
+  const pctx=pieceC.getContext('2d');
+
+  // 1. צייר את ה-snapData על ה-canvas (רק האזור הרלוונטי)
+  //    כך הפיקסלים "inside" יקבלו את הצבע הנכון
+  const snapImgCanvas=document.createElement('canvas');
+  snapImgCanvas.width=cw; snapImgCanvas.height=ch;
+  snapImgCanvas.getContext('2d').putImageData(snapData,0,0);
+  pctx.drawImage(snapImgCanvas, bx0,by0,bw,bh, 0,0,bw,bh);
+
+  // 2. בנה mask canvas — לבן במקומות inside, שחור-שקוף בחוץ
+  const maskC=document.createElement('canvas');
+  maskC.width=bw; maskC.height=bh;
+  const mctx=maskC.getContext('2d');
+  const mid=mctx.createImageData(bw,bh);
+  for(let y=0;y<bh;y++)for(let x=0;x<bw;x++){
+    const gx=bx0+x, gy=by0+y;
+    const j=(y*bw+x)*4;
+    if(inside[gy*cw+gx]){
+      mid.data[j]=255; mid.data[j+1]=255; mid.data[j+2]=255; mid.data[j+3]=255;
+    }
+    // else: (0,0,0,0) — שקוף
+  }
+  mctx.putImageData(mid,0,0);
+
+  // 3. השתמש ב-destination-in כדי לחתוך — ישאיר רק פיקסלי inside
+  pctx.globalCompositeOperation='destination-in';
+  pctx.drawImage(maskC,0,0);
+  pctx.globalCompositeOperation='source-over';
+
+  cutOutCanvas=pieceC;
+
+  // שחזר את הרקע לפני ציור הצורה האדומה
+  ctx.putImageData(snapData,0,0);
+
+  // בטיחות: מחק כל פיקסל אדום שיורי באזור ההיקף (antialiasing, snapshot ישן)
+  {
+    const ex0=Math.max(0,rx0-3), ey0=Math.max(0,ry0-3);
+    const ew=Math.min(cw,rx1+4)-ex0, eh=Math.min(ch,ry1+4)-ey0;
+    const cleanData=ctx.getImageData(ex0,ey0,ew,eh);
+    const cd=cleanData.data;
+    for(let i=0;i<cd.length;i+=4){
+      const dr=cd[i]-BR, dg=cd[i+1]-BG, db=cd[i+2]-BB;
+      if(dr*dr+dg*dg+db*db<=lim && cd[i+3]>64){
+        cd[i]=255; cd[i+1]=255; cd[i+2]=255; cd[i+3]=255;
+      }
+    }
+    ctx.putImageData(cleanData,ex0,ey0);
+  }
+
+  // שמור cutSel ו-cutSelBB לצרכי cutDoPasteAt
+  cutSel=inside; cutSelBB=[bx0,by0,bx1,by1];
+  cutPreSnap=null; // אפס — הפעולה הבאה תשמור snapshot חדש
+
+  // נקה את overlay של החותך (אחרת הצבע מופיע מעל)
+  if(cutCtx2) cutCtx2.clearRect(0,0,cutC2.width,cutC2.height);
+
+  // עבור ל-paste mode
   cutPasteMode=true;
-  cutStatus('🖱️ לחץ על הציור כדי להדביק שם...');
-  // visual cue on button
+  cutStatus(restoredContour ? '🖱️ ההיקף הוסר. לחץ להדבקה...' : '⚠️ ההיקף המקורי נשמר. לחץ להדבקה...');
   const pb=document.getElementById('cutPasteBtn');
   if(pb){pb.style.background='#0a5a0a';pb.style.borderColor='#88ff88';}
-  // change cursor on cutCanvas
   if(cutC2) cutC2.style.cursor='copy';
 }
 
@@ -1794,7 +2069,8 @@ function cutDoPasteAt(cx,cy){
   if(cutC2) cutC2.style.cursor='crosshair';
   const pb=document.getElementById('cutPasteBtn');
   if(pb){pb.style.background='#1a3a1a';pb.style.borderColor='#44bb44';}
-  // הצג כ-piece ניתן לגרירה — מרכז על נקודת הנגיעה
+  saveHistory();
+  // cutOutCanvas ורקע כבר מוכנים מ-cutStartPasteMode — פשוט הדבק כחתיכה
   cutDoPasteAsPiece(cx, cy);
   cutStatus('✅ גרור למיקום הרצוי ולחץ 📌 קבע');
 }
@@ -1821,17 +2097,13 @@ function cutDoPasteAsPiece(startX, startY){
 
   // צור ImageData מה-canvas (לצרכי תאימות עם שאר הקוד)
   // שמור גם את ה-canvas המקורי כ-sourceCanvas לציור מהיר
-  const srcCanvas=document.createElement('canvas');
-  srcCanvas.width=bw; srcCanvas.height=bh;
-  srcCanvas.getContext('2d').drawImage(cutOutCanvas,0,0);
-
-  // imageData לצרכי stampPiece וכו'
-  const dummyData=srcCanvas.getContext('2d').getImageData(0,0,bw,bh);
+  // השתמש ב-cutOutCanvas ישירות — ללא העתקה (שומר שקיפות)
+  const dummyData=cutOutCanvas.getContext('2d').getImageData(0,0,bw,bh);
 
   piece={
     imageData:dummyData,
     origImageData:dummyData,
-    sourceCanvas:srcCanvas,
+    sourceCanvas:cutOutCanvas,
     origX:fx, origY:fy,
     w:bw, h:bh,
     floatX:fx, floatY:fy,
@@ -1878,6 +2150,8 @@ if(cutC2){
     if(cutPasteMode){
       cutDoPasteAt(x,y);
     } else {
+      // שמור snapshot לפני הלחיצה (cutC2 גבוה מ-MC אז onDown של MC לא רץ)
+      if(!cutPreSnap) cutPreSnap=ctx.getImageData(0,0,MC.width,MC.height);
       cutSelectAt(x,y);
     }
   },{passive:false});
@@ -2394,6 +2668,8 @@ function setMode(m){
   if(cutCtrl) cutCtrl.style.display=m==='cut'?'flex':'none';
   if(m==='cut'){
     cutC.width=wrap.clientWidth; cutC.height=wrap.clientHeight;
+    // שמור snapshot של הציור ברגע כניסה ל-cut — לשחזור הרקע אחרי גזירה
+    cutPreSnap=ctx.getImageData(0,0,MC.width,MC.height);
     // אל תאפס cutOutCanvas/cutPasteMode — המשתמש עשוי להיות באמצע הדבקה
     cutSel=null; cutSelBB=null; cutSeeds=[];
     if(cutCtx2) cutCtx2.clearRect(0,0,cutC2.width,cutC2.height);
@@ -2725,6 +3001,8 @@ function clearEraserTrail(){
 function onDown(e){
   e.preventDefault();
   if(mode==='zoom') return;
+  // שמור snapshot לפני ציור ההיקף (לצורך cutFlood)
+  if(mode==='cut'&&!cutPasteMode&&!cutPreSnap) cutPreSnap=ctx.getImageData(0,0,MC.width,MC.height);
   selPinchPtrs.set(e.pointerId,{x:e.clientX,y:e.clientY});
   if(selRect&&selPinchPtrs.size>=2){drawing=false;return;}
   closeSpectrum();
@@ -3246,13 +3524,118 @@ function smartErase(){
 }
 
 function eraseSel(){
-  // erase the selected shape from mainCanvas
   ctx.save();
-  if(selMode==='lasso'&&lassoPoints&&lassoPoints.length>2){
-    ctx.beginPath();lassoPoints.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.closePath();
-    ctx.fillStyle='#fff';ctx.fill();
+  const useFill=document.getElementById('cutFill')&&document.getElementById('cutFill').checked;
+
+  if(cutSel&&cutSelBB){
+    // Flood-fill cut: erase selection + border, optionally fill with pattern
+    const cw=MC.width, ch=MC.height;
+    const full=ctx.getImageData(0,0,cw,ch);
+    const d=full.data;
+    // Step 1: start with the selection mask, then expand into border-colored pixels
+    const dilated=new Uint8Array(cutSel);
+    if(cutBorderColor&&cutSelBB){
+      const [br,bg,bb3,ba]=cutBorderColor;
+      const blim=60*60*3;
+      const isBorderPx=i=>{const j=i*4,dr=d[j]-br,dg=d[j+1]-bg,db2=d[j+2]-bb3,da=d[j+3]-ba;return dr*dr+dg*dg+db2*db2+da*da<=blim;};
+      const [sbx0,sby0,sbx1,sby1]=cutSelBB;
+      const margin=15;
+      const fx0=Math.max(0,sbx0-margin), fx1=Math.min(cw-1,sbx1+margin);
+      const fy0=Math.max(0,sby0-margin), fy1=Math.min(ch-1,sby1+margin);
+      const bst=new Int32Array(cw*ch); let bsp=0;
+      for(let y=fy0;y<=fy1;y++)for(let x=fx0;x<=fx1;x++){
+        const i=y*cw+x;
+        if(!dilated[i]) continue;
+        const tryPush=(q,qx,qy)=>{if(qx>=fx0&&qx<=fx1&&qy>=fy0&&qy<=fy1&&!dilated[q]&&isBorderPx(q)){dilated[q]=1;bst[bsp++]=q;}};
+        if(x>fx0) tryPush(i-1,x-1,y);
+        if(x<fx1) tryPush(i+1,x+1,y);
+        if(y>fy0) tryPush(i-cw,x,y-1);
+        if(y<fy1) tryPush(i+cw,x,y+1);
+      }
+      while(bsp){
+        const i=bst[--bsp], x=i%cw, y=(i/cw)|0;
+        const tryPush=(q,qx,qy)=>{if(qx>=fx0&&qx<=fx1&&qy>=fy0&&qy<=fy1&&!dilated[q]&&isBorderPx(q)){dilated[q]=1;bst[bsp++]=q;}};
+        tryPush(i-1,x-1,y); tryPush(i+1,x+1,y); tryPush(i-cw,x,y-1); tryPush(i+cw,x,y+1);
+      }
+    }
+    // Step 2: also mark any remaining border-colored pixels in the BB region
+    if(cutBorderColor&&cutSelBB){
+      const [br,bg,bb3,ba]=cutBorderColor;
+      const blim=50*50*3;
+      const [sbx0,sby0,sbx1,sby1]=cutSelBB;
+      const margin=20;
+      const fx0=Math.max(0,sbx0-margin), fx1=Math.min(cw-1,sbx1+margin);
+      const fy0=Math.max(0,sby0-margin), fy1=Math.min(ch-1,sby1+margin);
+      for(let y=fy0;y<=fy1;y++)for(let x=fx0;x<=fx1;x++){
+        if(dilated[y*cw+x])continue;
+        const j=(y*cw+x)*4,dr=d[j]-br,dg=d[j+1]-bg,db2=d[j+2]-bb3;
+        if(dr*dr+dg*dg+db2*db2<=blim){dilated[y*cw+x]=1;}
+      }
+    }
+    // Step 3: dilate 3 pixels to smooth edges
+    for(let pass=0;pass<3;pass++){
+      const tmp=dilated.slice();
+      for(let y=1;y<ch-1;y++)for(let x=1;x<cw-1;x++){
+        if(tmp[y*cw+x])continue;
+        if(tmp[(y-1)*cw+x]||tmp[(y+1)*cw+x]||tmp[y*cw+x-1]||tmp[y*cw+x+1]||
+           tmp[(y-1)*cw+x-1]||tmp[(y-1)*cw+x+1]||tmp[(y+1)*cw+x-1]||tmp[(y+1)*cw+x+1]){dilated[y*cw+x]=1;}
+      }
+    }
+    const bb=cutBbox(dilated,cw,ch);
+    if(!bb){ctx.restore();return;}
+    const [x0,y0,x1,y1]=bb;
+    const getpx=(cx,cy)=>{const i=(cy*cw+cx)*4;return[d[i],d[i+1],d[i+2],d[i+3]];};
+
+    // מחק את כל הפיקסלים במסכה עם לבן
+    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
+      if(!dilated[y*cw+x])continue;
+      const i=(y*cw+x)*4;
+      d[i]=255;d[i+1]=255;d[i+2]=255;d[i+3]=255;
+    }
+    ctx.putImageData(full,0,0);
+
+  } else if(useFill&&selRect){
+    // Content-aware fill for rect selection — nearest-pixel, not blend
+    const rx0=Math.round(selRect.x), ry0=Math.round(selRect.y);
+    const rw=Math.round(selRect.w), rh=Math.round(selRect.h);
+    const rx1=rx0+rw-1, ry1=ry0+rh-1;
+    const cw=MC.width, ch=MC.height;
+    const full=ctx.getImageData(0,0,cw,ch);
+    const d=full.data;
+    const getpx=(cx,cy)=>{
+      if(cx<0)cx=0;if(cx>=cw)cx=cw-1;if(cy<0)cy=0;if(cy>=ch)cy=ch-1;
+      const i=(cy*cw+cx)*4;return[d[i],d[i+1],d[i+2],d[i+3]];
+    };
+    for(let row=0;row<rh;row++){
+      const ty=ry0+row;
+      const dT=row+1, dB=rh-row;
+      for(let col=0;col<rw;col++){
+        const tx=rx0+col;
+        const dL=col+1, dR=rw-col;
+        const dH=Math.min(dL,dR), dV=Math.min(dT,dB);
+        const hx=dL<=dR?rx0-1:rx1+1;
+        const vy=dT<=dB?ry0-1:ry1+1;
+        let r,g,b,a;
+        if(dH<=dV){
+          const ph=getpx(hx,ty),pv=getpx(tx,vy);
+          const wh=dV/(dH+dV);
+          r=Math.round(ph[0]*wh+pv[0]*(1-wh));g=Math.round(ph[1]*wh+pv[1]*(1-wh));
+          b=Math.round(ph[2]*wh+pv[2]*(1-wh));a=Math.round(ph[3]*wh+pv[3]*(1-wh));
+        } else {
+          const ph=getpx(hx,ty),pv=getpx(tx,vy);
+          const wv=dH/(dH+dV);
+          r=Math.round(pv[0]*wv+ph[0]*(1-wv));g=Math.round(pv[1]*wv+ph[1]*(1-wv));
+          b=Math.round(pv[2]*wv+ph[2]*(1-wv));a=Math.round(pv[3]*wv+ph[3]*(1-wv));
+        }
+        const i=(ty*cw+tx)*4;
+        d[i]=r;d[i+1]=g;d[i+2]=b;d[i+3]=a;
+      }
+    }
+    ctx.putImageData(full,0,0);
+
   } else if(selRect){
-    ctx.fillStyle='#fff';ctx.fillRect(Math.round(selRect.x),Math.round(selRect.y),Math.round(selRect.w),Math.round(selRect.h));
+    ctx.fillStyle='#fff';
+    ctx.fillRect(Math.round(selRect.x),Math.round(selRect.y),Math.round(selRect.w),Math.round(selRect.h));
   }
   ctx.restore();
 }
@@ -3443,7 +3826,7 @@ function redrawPiece(){
     // normal mode — just draw piece
     pCtx.save();
     pCtx.globalAlpha=opacity;
-    pCtx.shadowColor='rgba(0,0,0,0.4)';pCtx.shadowBlur=10;pCtx.shadowOffsetX=3;pCtx.shadowOffsetY=3;
+    if(!piece.fromCutter){pCtx.shadowColor='rgba(0,0,0,0.4)';pCtx.shadowBlur=10;pCtx.shadowOffsetX=3;pCtx.shadowOffsetY=3;}
     pCtx.translate(cx,cy);
     pCtx.rotate(rad);
     if(piece.flipHProg) pCtx.scale(flipScale(piece.flipHProg),1);
@@ -4727,23 +5110,14 @@ async function saveImageFromDataURL(dataURL,filename){
   for(let i=0;i<bs.length;i++) arr[i]=bs.charCodeAt(i);
   const blob=new Blob([arr],{type:'image/png'});
 
-  // Method 1: Capacitor Filesystem (Android APK)
+  // Android APK: use Web Share (only reliable method in WebView)
   if(window.Capacitor&&window.Capacitor.isNativePlatform&&window.Capacitor.isNativePlatform()){
-    try{
-      const {Filesystem,Directory}=window.Capacitor.Plugins||{};
-      if(Filesystem){
-        const b64=dataURL.split(',')[1];
-        await Filesystem.writeFile({path:filename,data:b64,directory:Directory.Documents||'DOCUMENTS',recursive:true});
-        showToast('💾 נשמר: '+filename); return;
-      }
-    }catch(e){ console.warn('Capacitor save failed',e); }
-    // fallback: Web Share
     const sf=new File([blob],filename,{type:'image/png'});
     if(navigator.canShare&&navigator.canShare({files:[sf]})){
       try{ await navigator.share({files:[sf],title:filename}); showToast('✅ שותף!'); return; }
       catch(e){ if(e.name==='AbortError') return; }
     }
-    showToast('⚠️ לא נשמר'); return;
+    showToast('⚠️ שיתוף לא זמין במכשיר זה'); return;
   }
 
   // Method 2: saved folder handle
